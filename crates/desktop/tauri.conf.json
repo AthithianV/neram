@@ -5,9 +5,9 @@
     "identifier": "Neram",
     "build": {
         "beforeDevCommand": "npm run dev",
-        "devUrl": "http://localhost:3000",
+        "devUrl": "http://127.0.0.1:1420",
         "beforeBuildCommand": "npm run build",
-        "frontendDist": "../dist"
+        "frontendDist": "../../build"
     },
     "app": {
         "security": {
