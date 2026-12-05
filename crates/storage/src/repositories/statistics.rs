@@ -1,111 +1,91 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use chrono::{Duration, NaiveDate};
-use sea_orm::*;
+use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
-use crate::models::{
-    project::MinimalProjectModel,
-    statistics::{DayStat, ProjectDayStat, StatisticsFilter},
-};
-use ::entity::{
-    projects::Entity as Project,
-    sessions::{
-        Column as SessionColumn, Entity as Session, Model as SessionModel,
-        Relation as SessionRelation,
-    },
-    sessions_tags::Relation as SessionTagRelation,
-    tags::Column as TagColumn,
-};
+use crate::models::projects::MinimalProjectModel;
+use crate::models::statistics::{DayStat, ProjectDayStat, StatisticsFilter};
 
 pub struct StatisticsRepository<'a> {
-    db: &'a DatabaseConnection,
+    db: &'a SqlitePool,
+}
+
+#[derive(FromRow)]
+struct StatRow {
+    date: NaiveDate,
+    project_id: i32,
+    project_title: String,
+    project_icon: Option<String>,
+    project_color: Option<String>,
+    total_seconds: i64,
 }
 
 impl<'a> StatisticsRepository<'a> {
-    pub fn new(db: &'a DatabaseConnection) -> Self {
+    pub fn new(db: &'a SqlitePool) -> Self {
         Self { db }
     }
 
     pub async fn get_statistics(
         &self,
         statistics_filter: StatisticsFilter,
-    ) -> Result<Vec<DayStat>, DbErr> {
+    ) -> anyhow::Result<Vec<DayStat>> {
         let StatisticsFilter {
             start_date,
             end_date,
             project_ids,
-            tag_ids,
         } = statistics_filter;
 
-        let mut query = Session::find()
-            .filter(SessionColumn::Date.gte(start_date))
-            .filter(SessionColumn::Date.lte(end_date));
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT DATE(s.date) AS date, \
+             p.id AS project_id, \
+             p.title AS project_title, \
+             p.icon AS project_icon, \
+             p.color AS project_color, \
+             COALESCE(SUM(s.session_duration_sec), 0) AS total_seconds \
+             FROM sessions s \
+             INNER JOIN projects p ON p.id = s.project_id \
+             WHERE DATE(s.date) >= ",
+        );
+        qb.push_bind(start_date);
+        qb.push(" AND DATE(s.date) <= ");
+        qb.push_bind(end_date);
 
         if let Some(pids) = project_ids {
-            query = query.filter(SessionColumn::ProjectId.is_in(pids));
+            if pids.is_empty() {
+                qb.push(" AND 1 = 0");
+            } else {
+                qb.push(" AND s.project_id IN (");
+                let mut separated = qb.separated(", ");
+                for pid in pids {
+                    separated.push_bind(pid);
+                }
+                separated.push_unseparated(")");
+            }
         }
 
-        if let Some(tids) = tag_ids {
-            query = query
-                .join(JoinType::InnerJoin, SessionRelation::SessionsTags.def())
-                .join(JoinType::InnerJoin, SessionTagRelation::Tags.def())
-                .filter(TagColumn::Id.is_in(tids))
-                .distinct_on([SessionColumn::Id]);
+        qb.push(" GROUP BY DATE(s.date), p.id ORDER BY DATE(s.date) ASC");
+
+        let rows: Vec<StatRow> = qb.build_query_as().fetch_all(self.db).await?;
+
+        let mut day_map: BTreeMap<NaiveDate, Vec<ProjectDayStat>> = BTreeMap::new();
+        for row in rows {
+            day_map.entry(row.date).or_default().push(ProjectDayStat {
+                project: MinimalProjectModel {
+                    id: row.project_id,
+                    title: row.project_title,
+                    icon: row.project_icon,
+                    color: row.project_color,
+                },
+                total_seconds: row.total_seconds,
+            });
         }
 
-        let all_sessions = query.all(self.db).await?;
-
-        // Step 2: Group by day
-        let mut day_map: BTreeMap<NaiveDate, Vec<SessionModel>> = BTreeMap::new();
-
-        for session in all_sessions {
-            let date = session.date; // Extract only the date part
-            day_map.entry(date).or_default().push(session);
-        }
-
-        // Generate all dates in the range
         let mut result = Vec::new();
         let mut current_date = start_date;
-        let end_date = end_date;
 
         while current_date <= end_date {
-            let sessions_on_day = day_map.get(&current_date);
-
-            let mut project_map: HashMap<i32, (MinimalProjectModel, i64)> = HashMap::new();
-
-            if let Some(sessions) = sessions_on_day {
-                for session in sessions {
-                    let duration = session.session_duration_sec as i64;
-
-                    if let Some((_, total)) = project_map.get_mut(&session.project_id) {
-                        *total += duration;
-                    } else {
-                        let project = Project::find_by_id(session.project_id)
-                            .one(self.db)
-                            .await?
-                            .ok_or(DbErr::Custom(format!(
-                                "Project not found: {}",
-                                session.project_id
-                            )))?;
-
-                        project_map.insert(
-                            session.project_id,
-                            (MinimalProjectModel::from(project), duration),
-                        );
-                    }
-                }
-            }
-
-            let mut projects = Vec::new();
-            let mut day_total = 0;
-
-            for (_pid, (project, total)) in project_map {
-                day_total += total;
-                projects.push(ProjectDayStat {
-                    project,
-                    total_seconds: total,
-                });
-            }
+            let projects = day_map.remove(&current_date).unwrap_or_default();
+            let day_total: i64 = projects.iter().map(|p| p.total_seconds).sum();
 
             result.push(DayStat {
                 date: current_date,

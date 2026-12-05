@@ -1,44 +1,54 @@
-use ::entity::settings::{ActiveModel as SettingsActiveModel, Entity as Settings};
-use sea_orm::*;
+use sqlx::SqlitePool;
 
-use crate::models::settings::{ReadSettingsModel, UpdateSettingsModel};
-// use crate::models::settings::Theme;
+use crate::models::settings::Settings;
 
 pub struct SettingsRepository<'a> {
-    db: &'a DatabaseConnection,
+    db: &'a SqlitePool,
 }
 
 impl<'a> SettingsRepository<'a> {
-    pub fn new(db: &'a DatabaseConnection) -> Self {
+    pub fn new(db: &'a SqlitePool) -> Self {
         Self { db }
     }
 
-    pub async fn get(&self) -> Result<ReadSettingsModel, DbErr> {
-        let settings = Settings::find().all(self.db).await?;
-        Ok(ReadSettingsModel::from(settings.first().unwrap()))
+    pub async fn get_by_key(&self, key: &str) -> anyhow::Result<Option<Settings>> {
+        let setting =
+            sqlx::query_as::<_, Settings>("SELECT key, value FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(self.db)
+                .await?;
+
+        Ok(setting)
     }
 
-    pub async fn update(&self, settings_to_update: UpdateSettingsModel) -> Result<(), DbErr> {
-        let settings = Settings::find().all(self.db).await?;
-        let setting_model = settings
-            .first()
-            .ok_or(DbErr::Custom("Settings not found".into()))?
-            .clone();
-        let mut current_setting: SettingsActiveModel = setting_model.into();
+    pub async fn get_all(&self) -> anyhow::Result<Vec<Settings>> {
+        let settings =
+            sqlx::query_as::<_, Settings>("SELECT key, value FROM settings ORDER BY key")
+                .fetch_all(self.db)
+                .await?;
 
-        if let Some(theme) = settings_to_update.theme {
-            current_setting.theme = Set(theme);
-        }
+        Ok(settings)
+    }
 
-        if let Some(date_format) = settings_to_update.date_format {
-            current_setting.date_format = Set(date_format);
-        }
+    pub async fn set(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(self.db)
+        .await?;
 
-        if let Some(time_format) = settings_to_update.time_format {
-            current_setting.time_format = Set(time_format);
-        }
-
-        current_setting.update(self.db).await?;
         Ok(())
+    }
+
+    pub async fn delete(&self, key: &str) -> anyhow::Result<u64> {
+        let result = sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key)
+            .execute(self.db)
+            .await?;
+
+        Ok(result.rows_affected())
     }
 }

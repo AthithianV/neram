@@ -4,5 +4,4 @@ pub mod session;
 pub mod settings;
 pub mod statistics;
 pub mod summary;
-pub mod tag;
 pub mod task;

@@ -1,178 +1,152 @@
-use ::entity::tasks_tags::{ActiveModel as TaskTagsActiveModel, Entity as TaskTags};
-use ::entity::{
-    sessions::{Column as SessionColumn, Entity as Session},
-    tasks::{
-        ActiveModel as TaskActiveModel, Column as TaskColumn, Entity as Task, Model as TaskModel,
-        Relation as TaskRelation,
-    },
-};
-use sea_orm::*;
-use sea_orm::{sea_query::Expr, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use sqlx::SqlitePool;
 
-use crate::models::task::{CreateTaskModel, ReadTaskModel};
+use crate::models::tasks::{CreateTaskModel, ReadTaskModel, Tasks};
 use crate::time::now;
 
 pub struct TaskRepository<'a> {
-    db: &'a DatabaseConnection,
+    db: &'a SqlitePool,
 }
 
 impl<'a> TaskRepository<'a> {
-    pub fn new(db: &'a DatabaseConnection) -> Self {
+    pub fn new(db: &'a SqlitePool) -> Self {
         Self { db }
     }
 
-    pub async fn create(&self, task: &CreateTaskModel) -> Result<TaskModel, DbErr> {
-        let active_model = TaskActiveModel {
-            title: Set(task.title.clone()),
-            description: Set(task.description.clone()),
-            project_id: Set(task.project_id),
-            status: Set(task.status.clone()),
-            priority: Set(task.priority.clone()),
-            deadline: Set(task.deadline.clone()),
-            started_at: Set(task.started_at.clone()),
-            completed_at: Set(task.completed_at.clone()),
-            estimated_time: Set(task.estimated_time),
-            created_at: Set(now()),
-            updated_at: Set(now()),
-            ..Default::default()
-        };
+    pub async fn create(&self, task: &CreateTaskModel) -> anyhow::Result<Tasks> {
+        let current_time = now();
+        let priority = task.priority.as_deref().unwrap_or("LOW");
 
-        let model = active_model.insert(self.db).await?;
-        Ok(model)
+        let created = sqlx::query_as::<_, Tasks>(
+            "INSERT INTO tasks \
+             (title, description, project_id, status, priority, deadline, started_at, \
+              completed_at, estimated_time, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             RETURNING id, title, description, project_id, status, priority, deadline, \
+             started_at, completed_at, estimated_time, created_at, updated_at",
+        )
+        .bind(&task.title)
+        .bind(&task.description)
+        .bind(task.project_id)
+        .bind(&task.status)
+        .bind(priority)
+        .bind(task.deadline)
+        .bind(task.started_at)
+        .bind(task.completed_at)
+        .bind(task.estimated_time)
+        .bind(current_time)
+        .bind(current_time)
+        .fetch_one(self.db)
+        .await?;
+
+        Ok(created)
     }
 
-    pub async fn find_by_id(&self, task_id: i32) -> Result<Option<ReadTaskModel>, DbErr> {
-        let task_with_duration = Task::find()
-            .filter(TaskColumn::Id.eq(task_id))
-            .join(JoinType::LeftJoin, TaskRelation::Sessions.def())
-            .column_as(
-                Expr::col((Session, SessionColumn::SessionDurationSec)).sum(),
-                "total_duration_sec",
-            )
-            .group_by(TaskColumn::Id)
-            .into_model::<ReadTaskModel>()
-            .one(self.db)
-            .await?;
+    pub async fn find_by_id(&self, task_id: i32) -> anyhow::Result<Option<ReadTaskModel>> {
+        let task = sqlx::query_as::<_, ReadTaskModel>(
+            "SELECT t.id, t.title, t.description, t.project_id, t.status, t.priority, \
+             t.deadline, t.started_at, t.completed_at, t.estimated_time, \
+             t.created_at, t.updated_at, \
+             SUM(s.session_duration_sec) AS total_duration_sec \
+             FROM tasks t \
+             LEFT JOIN sessions s ON s.task_id = t.id \
+             WHERE t.id = ? \
+             GROUP BY t.id",
+        )
+        .bind(task_id)
+        .fetch_optional(self.db)
+        .await?;
 
-        Ok(task_with_duration)
+        Ok(task)
     }
 
     pub async fn find_all(
         &self,
         project_id: Option<i32>,
         status: Option<String>,
-    ) -> Result<Vec<ReadTaskModel>, DbErr> {
-        let mut cond = Condition::all();
+    ) -> anyhow::Result<Vec<ReadTaskModel>> {
+        let tasks = sqlx::query_as::<_, ReadTaskModel>(
+            "SELECT t.id, t.title, t.description, t.project_id, t.status, t.priority, \
+             t.deadline, t.started_at, t.completed_at, t.estimated_time, \
+             t.created_at, t.updated_at, \
+             SUM(CASE WHEN s.end_time IS NOT NULL THEN s.session_duration_sec ELSE NULL END) AS total_duration_sec \
+             FROM tasks t \
+             LEFT JOIN sessions s ON s.task_id = t.id \
+             WHERE (?1 IS NULL OR t.project_id = ?1) \
+               AND (?2 IS NULL OR t.status = ?2) \
+             GROUP BY t.id \
+             ORDER BY \
+               t.deadline IS NULL ASC, \
+               t.deadline ASC, \
+               CASE t.priority \
+                 WHEN 'CRITICAL' THEN 1 \
+                 WHEN 'HIGH' THEN 2 \
+                 WHEN 'MEDIUM' THEN 3 \
+                 WHEN 'LOW' THEN 4 \
+                 ELSE 5 \
+               END ASC, \
+               t.updated_at DESC",
+        )
+        .bind(project_id)
+        .bind(status)
+        .fetch_all(self.db)
+        .await?;
 
-        if let Some(project_id) = project_id {
-            cond = cond.add(TaskColumn::ProjectId.eq(project_id));
-        }
-
-        if let Some(status) = status {
-            cond = cond.add(TaskColumn::Status.eq(status));
-        }
-
-        let tasks = Task::find()
-            .column_as(Expr::value(0), "total_duration_sec")
-            .filter(cond)
-            .order_by_asc(Expr::cust("Deadline IS NULL"))
-            .order_by_asc(TaskColumn::Deadline)
-            .order_by_asc(TaskColumn::Priority)
-            .order_by_desc(TaskColumn::UpdatedAt)
-            .into_model::<ReadTaskModel>()
-            .all(self.db)
-            .await?;
-
-        let durations: Vec<(i32, Option<i64>)> = Session::find()
-            .select_only()
-            .column(SessionColumn::TaskId)
-            .column_as(
-                Expr::col(SessionColumn::SessionDurationSec).sum(),
-                "total_duration_sec",
-            )
-            .filter(SessionColumn::TaskId.is_in(tasks.iter().map(|t| t.id)))
-            .filter(SessionColumn::EndTime.is_not_null())
-            .group_by(SessionColumn::TaskId)
-            .into_tuple()
-            .all(self.db)
-            .await?;
-
-        let duration_map: std::collections::HashMap<i32, i64> = durations
-            .into_iter()
-            .map(|(task_id, total)| (task_id, total.unwrap_or(0)))
-            .collect();
-
-        let tasks_with_durations = tasks
-            .into_iter()
-            .map(|mut t| {
-                t.total_duration_sec = duration_map.get(&t.id).and_then(|&dur| Some(dur));
-                t
-            })
-            .collect::<Vec<_>>();
-
-        Ok(tasks_with_durations)
+        Ok(tasks)
     }
 
-    pub async fn update(&self, task_id: i32, task: &CreateTaskModel) -> Result<(), DbErr> {
-        let task_model = Task::find_by_id(task_id).one(self.db).await?;
-        let mut task_active_model: TaskActiveModel = task_model.unwrap().into();
+    pub async fn update(&self, task_id: i32, task: &CreateTaskModel) -> anyhow::Result<()> {
+        let current_time = now();
+        let priority = task.priority.as_deref().unwrap_or("LOW");
 
-        task_active_model.title = Set(task.title.clone());
-        task_active_model.description = Set(task.description.clone());
-        task_active_model.project_id = Set(task.project_id);
-        task_active_model.status = Set(task.status.clone());
-        task_active_model.priority = Set(task.priority.clone());
-        task_active_model.deadline = Set(task.deadline.clone());
-        task_active_model.started_at = Set(task.started_at.clone());
-        task_active_model.completed_at = Set(task.completed_at.clone());
-        task_active_model.estimated_time = Set(task.estimated_time);
-        task_active_model.updated_at = Set(now());
+        let result = sqlx::query(
+            "UPDATE tasks SET \
+             title = ?, description = ?, project_id = ?, status = ?, priority = ?, \
+             deadline = ?, started_at = ?, completed_at = ?, estimated_time = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&task.title)
+        .bind(&task.description)
+        .bind(task.project_id)
+        .bind(&task.status)
+        .bind(priority)
+        .bind(task.deadline)
+        .bind(task.started_at)
+        .bind(task.completed_at)
+        .bind(task.estimated_time)
+        .bind(current_time)
+        .bind(task_id)
+        .execute(self.db)
+        .await?;
 
-        let _ = task_active_model.update(self.db).await?;
+        if result.rows_affected() == 0 {
+            anyhow::bail!("Task not found: {}", task_id);
+        }
+
         Ok(())
     }
 
-    pub async fn delete(
-        &self,
-        id: i32,
-        should_delete_sessions: bool,
-    ) -> Result<DeleteResult, DbErr> {
+    pub async fn delete(&self, id: i32, should_delete_sessions: bool) -> anyhow::Result<u64> {
+        let mut tx = self.db.begin().await?;
+
         if should_delete_sessions {
-            Session::delete_many()
-                .filter(<Session as EntityTrait>::Column::TaskId.eq(id))
-                .exec(self.db)
+            sqlx::query("DELETE FROM sessions WHERE task_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
                 .await?;
         } else {
-            Session::update_many()
-                .col_expr(
-                    <Session as EntityTrait>::Column::TaskId,
-                    sea_orm::prelude::Expr::value(None::<i32>),
-                )
-                .filter(<Session as EntityTrait>::Column::TaskId.eq(id))
-                .exec(self.db)
+            sqlx::query("UPDATE sessions SET task_id = NULL WHERE task_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
                 .await?;
         }
 
-        let result = Task::delete_by_id(id).exec(self.db).await?;
-        Ok(result)
-    }
-
-    pub async fn add_tag_to_task(&self, task_id: i32, tag_id: i32) -> Result<(), DbErr> {
-        let active_model = TaskTagsActiveModel {
-            task_id: Set(task_id),
-            tag_id: Set(tag_id),
-        };
-
-        active_model.insert(self.db).await?;
-        Ok(())
-    }
-
-    pub async fn remove_tag_from_task(&self, task_id: i32, tag_id: i32) -> Result<(), DbErr> {
-        <TaskTags as EntityTrait>::delete_many()
-            .filter(<TaskTags as EntityTrait>::Column::TaskId.eq(task_id))
-            .filter(<TaskTags as EntityTrait>::Column::TagId.eq(tag_id))
-            .exec(self.db)
+        let result = sqlx::query("DELETE FROM tasks WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+
+        tx.commit().await?;
+
+        Ok(result.rows_affected())
     }
 }

@@ -1,0 +1,29 @@
+[package]
+name = "storage"
+version = "0.1.0"
+description = "Neram Storage - To Persist data in Local"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "storage"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0.100"
+sqlx = { version = "0.8", features = [
+    "sqlite",
+    "runtime-tokio-native-tls",
+    "chrono",
+    "macros",
+] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.2", features = ["v4", "serde"] }
+dirs-next = "2.0"
+thiserror = "2"
+strum_macros = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread"] }

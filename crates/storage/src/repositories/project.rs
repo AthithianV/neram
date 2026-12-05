@@ -1,127 +1,117 @@
-use crate::models::project::{CreateProjectModel, MinimalProjectModel, ReadProjectModel};
-use crate::repository::pomodoro_settings::PomodoroSettingsRepository;
-use crate::time::now;
-use ::entity::projects::{
-    ActiveModel as ProjectActiveModel, Column as ProjectColumn, Entity as Project,
-    Model as ProjectModel,
-};
-use ::entity::projects_tags::{ActiveModel as ProjectsTagsActiveModel, Entity as ProjectsTags};
-use ::entity::sessions::{Column as SessionColumn, Entity as Session};
-use ::entity::tasks::{Column as TaskColumn, Entity as Task};
+use sqlx::SqlitePool;
 
-use sea_orm::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use crate::models::projects::{
+    CreateProjectModel, MinimalProjectModel, Projects, ReadProjectModel,
+};
+use crate::time::now;
 
 pub struct ProjectRepository<'a> {
-    db: &'a DatabaseConnection,
+    db: &'a SqlitePool,
 }
 
 impl<'a> ProjectRepository<'a> {
-    pub fn new(db: &'a DatabaseConnection) -> Self {
+    pub fn new(db: &'a SqlitePool) -> Self {
         Self { db }
     }
 
-    pub async fn create(&self, project: &CreateProjectModel) -> Result<ProjectModel, DbErr> {
-        let active_model = ProjectActiveModel {
-            title: Set(project.title.clone()),
-            description: Set(project.description.clone()),
-            color: Set(project.color.clone()),
-            client_name: Set(project.client_name.clone()),
-            started_at: Set(project.started_at.clone()),
-            deadline: Set(project.deadline.clone()),
-            completed_at: Set(project.completed_at.clone()),
-            is_billable: Set(project.is_billable),
-            billing_type: Set(project.billing_type.clone()),
-            hourly_rate: Set(project.hourly_rate),
-            fixed_rate: Set(project.fixed_rate),
-            currency: Set(project.currency.clone()),
-            created_at: Set(now()),
-            updated_at: Set(now()),
-            ..Default::default()
-        };
+    pub async fn create(&self, project: &CreateProjectModel) -> anyhow::Result<Projects> {
+        let current_time = now();
+        let created = sqlx::query_as::<_, Projects>(
+            "INSERT INTO projects (title, description, icon, color, started_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             RETURNING id, title, description, icon, color, started_at, created_at, updated_at",
+        )
+        .bind(&project.title)
+        .bind(&project.description)
+        .bind(&project.icon)
+        .bind(&project.color)
+        .bind(project.started_at)
+        .bind(current_time)
+        .bind(current_time)
+        .fetch_one(self.db)
+        .await?;
 
-        let model = active_model.insert(self.db).await?;
-        Ok(model)
+        Ok(created)
     }
 
-    pub async fn find_by_id(&self, id: i32) -> Result<Option<ReadProjectModel>, DbErr> {
-        let project_model = Project::find_by_id(id).one(self.db).await?;
-        let project = match project_model {
-            Some(project) => Some(ReadProjectModel::from(project)),
-            None => None,
-        };
+    pub async fn find_by_id(&self, id: i32) -> anyhow::Result<Option<ReadProjectModel>> {
+        let project = sqlx::query_as::<_, ReadProjectModel>(
+            "SELECT id, title, description, icon, color, started_at \
+             FROM projects WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.db)
+        .await?;
+
         Ok(project)
     }
 
-    pub async fn find_all(&self) -> Result<Vec<MinimalProjectModel>, DbErr> {
-        let projects = Project::find()
-            .order_by_desc(ProjectColumn::StartedAt)
-            .all(self.db)
-            .await?;
-        let minimal_projects = projects
-            .into_iter()
-            .map(|project| MinimalProjectModel::from(project))
-            .collect();
-        Ok(minimal_projects)
+    pub async fn find_all(&self) -> anyhow::Result<Vec<MinimalProjectModel>> {
+        let projects = sqlx::query_as::<_, MinimalProjectModel>(
+            "SELECT id, title, icon, color \
+             FROM projects \
+             ORDER BY started_at DESC",
+        )
+        .fetch_all(self.db)
+        .await?;
+
+        Ok(projects)
     }
 
-    pub async fn update(&self, project: &CreateProjectModel, project_id: i32) -> Result<(), DbErr> {
-        let project_opt = Project::find_by_id(project_id).one(self.db).await?;
-        let mut project_model: ProjectActiveModel = project_opt.unwrap().into();
+    pub async fn update(
+        &self,
+        project: &CreateProjectModel,
+        project_id: i32,
+    ) -> anyhow::Result<()> {
+        let current_time = now();
+        let result = sqlx::query(
+            "UPDATE projects \
+             SET title = ?, description = ?, icon = ?, color = ?, started_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&project.title)
+        .bind(&project.description)
+        .bind(&project.icon)
+        .bind(&project.color)
+        .bind(project.started_at)
+        .bind(current_time)
+        .bind(project_id)
+        .execute(self.db)
+        .await?;
 
-        project_model.title = Set(project.title.clone());
-        project_model.description = Set(project.description.clone());
-        project_model.color = Set(project.color.clone());
-        project_model.client_name = Set(project.client_name.clone());
-        project_model.started_at = Set(project.started_at.clone());
-        project_model.deadline = Set(project.deadline.clone());
-        project_model.completed_at = Set(project.completed_at.clone());
-        project_model.is_billable = Set(project.is_billable);
-        project_model.billing_type = Set(project.billing_type.clone());
-        project_model.hourly_rate = Set(project.hourly_rate);
-        project_model.fixed_rate = Set(project.fixed_rate);
-        project_model.currency = Set(project.currency.clone());
-        project_model.updated_at = Set(now());
+        if result.rows_affected() == 0 {
+            anyhow::bail!("Project not found: {}", project_id);
+        }
 
-        let _ = project_model.update(self.db).await?;
         Ok(())
     }
 
-    pub async fn delete(&self, id: i32) -> Result<DeleteResult, DbErr> {
-        let _ = Session::delete_many()
-            .filter(SessionColumn::ProjectId.eq(id))
-            .exec(self.db)
-            .await?;
-        let _ = Task::delete_many()
-            .filter(TaskColumn::ProjectId.eq(id))
-            .exec(self.db)
+    pub async fn delete(&self, id: i32) -> anyhow::Result<u64> {
+        let mut tx = self.db.begin().await?;
+
+        sqlx::query("DELETE FROM sessions WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
 
-        let pomodoro_setting_repository = PomodoroSettingsRepository::new(self.db);
-        pomodoro_setting_repository
-            .check_and_remove_project(id)
+        sqlx::query("DELETE FROM tasks WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
 
-        let result = Project::delete_by_id(id).exec(self.db).await?;
-        Ok(result)
-    }
-
-    pub async fn add_tag_to_project(&self, project_id: i32, tag_id: i32) -> Result<(), DbErr> {
-        let active_model = ProjectsTagsActiveModel {
-            project_id: Set(project_id),
-            tag_id: Set(tag_id),
-        };
-
-        active_model.insert(self.db).await?;
-        Ok(())
-    }
-
-    pub async fn remove_tag_from_project(&self, project_id: i32, tag_id: i32) -> Result<(), DbErr> {
-        <ProjectsTags as EntityTrait>::delete_many()
-            .filter(<ProjectsTags as EntityTrait>::Column::ProjectId.eq(project_id))
-            .filter(<ProjectsTags as EntityTrait>::Column::TagId.eq(tag_id))
-            .exec(self.db)
+        // Clear default_project before deleting so ON DELETE CASCADE doesn't remove the pomodoro row.
+        sqlx::query("UPDATE pomodoro SET default_project = NULL WHERE default_project = ?")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+
+        let result = sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(result.rows_affected())
     }
 }

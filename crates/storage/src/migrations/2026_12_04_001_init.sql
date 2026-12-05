@@ -6,7 +6,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS "schema_migrations" (
     "version" TEXT NOT NULL PRIMARY KEY,
     "applied_at" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-)
+);
 
 -- 1. Projects Table
 CREATE TABLE IF NOT EXISTS projects (
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS pomodoro (
 );
 
 -- Seed default pomodoro settings
-INSERT INTO pomodoro_settings DEFAULT VALUES;
+INSERT INTO pomodoro DEFAULT VALUES;
 
 -- 6. Settings Table
 CREATE TABLE IF NOT EXISTS "settings" (

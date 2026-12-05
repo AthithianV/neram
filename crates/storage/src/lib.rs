@@ -5,12 +5,13 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 
-use crate::migration::MIGRATION_TABLE;
+use crate::migrations::MIGRATION_TABLE;
 
-mod migration;
+mod migrations;
 
 pub mod models;
 pub mod repositories;
+pub mod time;
 
 pub async fn initialize_database() -> anyhow::Result<SqlitePool> {
     let data_path = dirs_next::data_dir()
@@ -23,18 +24,25 @@ pub async fn initialize_database() -> anyhow::Result<SqlitePool> {
 
     let options = SqliteConnectOptions::new()
         .filename(&data_path)
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .foreign_keys(true);
     let pool = SqlitePoolOptions::new().connect_with(options).await?;
 
+    run_migrations(&pool).await?;
+
+    Ok(pool)
+}
+
+pub async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     // The migration runner needs this table before it can check whether the
     // first migration has already been applied.
-    sqlx::raw_sql(MIGRATION_TABLE.sql).execute(&pool).await?;
+    sqlx::raw_sql(MIGRATION_TABLE.sql).execute(pool).await?;
 
-    for migration in migration::MIGRATIONS {
+    for migration in migrations::MIGRATIONS {
         let already_applied: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)")
                 .bind(migration.version)
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await?;
 
         if already_applied {
@@ -52,5 +60,5 @@ pub async fn initialize_database() -> anyhow::Result<SqlitePool> {
         transaction.commit().await?;
     }
 
-    Ok(pool)
+    Ok(())
 }
